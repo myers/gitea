@@ -214,7 +214,8 @@ func requiredStatusContextGlobs(ctx context.Context, repo *repo_model.Repository
 // CreateSkippedCommitStatusForFilteredWorkflow posts a skipped commit status for each job of a
 // workflow that matched the triggering event but was excluded by a branch/paths filter.
 // This lets a required status check tied to that context be satisfied without the workflow running.
-// Only contexts matching requiredGlobs are posted; a non-required context gets no skipped status.
+// Only contexts matching requiredGlobs are posted; a non-required context gets no skipped status,
+// and neither does a context the commit already has a status for.
 // No ActionRun is created, so the status has no target URL (there is no run/job to link to).
 // A non-empty scopedPrefix prefixes each context with its source repo, matching scoped runs.
 //
@@ -256,6 +257,15 @@ func CreateSkippedCommitStatusForFilteredWorkflow(ctx context.Context, repo *rep
 		return fmt.Errorf("jobparser.Parse: %w", err)
 	}
 
+	// A filter skip stands in for a check that would otherwise never report. A context the commit
+	// already reported (a real run on another branch, or the API) needs none, and posting one would
+	// supersede that verdict when the same commit is pushed to a filtered-out branch, e.g. a
+	// fast-forward of a protected branch onto a tested commit.
+	existing, err := git_model.GetLatestCommitStatus(ctx, repo.ID, commitID, db.ListOptionsAll)
+	if err != nil {
+		return fmt.Errorf("GetLatestCommitStatus: %w", err)
+	}
+
 	displayName := actions_module.WorkflowDisplayName(workflowID, content)
 	for _, sw := range workflows {
 		_, job := sw.Job()
@@ -269,6 +279,9 @@ func CreateSkippedCommitStatusForFilteredWorkflow(ctx context.Context, repo *rep
 		}
 		// Only a required context needs the skipped status.
 		if !slices.ContainsFunc(requiredGlobs, func(gp glob.Glob) bool { return gp.Match(ctxName) }) {
+			continue
+		}
+		if slices.ContainsFunc(existing, func(s *git_model.CommitStatus) bool { return s.Context == ctxName }) {
 			continue
 		}
 		// "Skipped" mirrors toCommitStatusDescription for StatusSkipped.

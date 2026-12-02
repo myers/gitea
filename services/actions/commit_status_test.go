@@ -15,7 +15,10 @@ import (
 	actions_module "gitea.dev/modules/actions"
 	"gitea.dev/modules/commitstatus"
 	"gitea.dev/modules/git"
+	"gitea.dev/modules/glob"
+	api "gitea.dev/modules/structs"
 	"gitea.dev/modules/timeutil"
+	webhook_module "gitea.dev/modules/webhook"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -128,6 +131,32 @@ func TestCreateCommitStatus_HidesOptionalPendingJobs(t *testing.T) {
 
 	require.NoError(t, db.Insert(t.Context(), &git_model.ProtectedBranch{RepoID: repo.ID, RuleName: "release", EnableStatusCheck: true}))
 	assert.Nil(t, newPendingJobFilter(t.Context(), run))
+}
+
+func TestCreateSkippedCommitStatusForFilteredWorkflow_KeepsExistingStatus(t *testing.T) {
+	require.NoError(t, unittest.PrepareTestDatabase())
+
+	repo := unittest.AssertExistsAndLoadBean(t, &repo_model.Repository{ID: 4})
+	branch := unittest.AssertExistsAndLoadBean(t, &git_model.Branch{RepoID: repo.ID, Name: repo.DefaultBranch})
+	sha := branch.CommitID
+	content := []byte("name: cand\non:\n  push:\n    branches: ['quench/**']\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n  other:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n")
+	payload := &api.PushPayload{HeadCommit: &api.PayloadCommit{ID: sha}}
+	required := []glob.Glob{glob.MustCompile("cand / *")}
+
+	// The commit already reported "cand / gate (push)" from a real run on a candidate branch.
+	require.NoError(t, createWorkflowCommitStatus(t.Context(), repo, sha, "cand / gate (push)", "cand.yaml", commitstatus.CommitStatusSuccess, "https://example.com/run", "Successful in 1s", false))
+
+	// A later push of the same commit to a branch the workflow filters out (e.g. trunk).
+	require.NoError(t, CreateSkippedCommitStatusForFilteredWorkflow(t.Context(), repo, webhook_module.HookEventPush, "push", "cand.yaml", content, payload, "", required))
+
+	gate := findCommitStatusesForContext(t, repo.ID, sha, "cand / gate (push)")
+	require.Len(t, gate, 1)
+	assert.Equal(t, commitstatus.CommitStatusSuccess, gate[0].State)
+
+	// A required context that never reported still gets its filter skip.
+	other := findCommitStatusesForContext(t, repo.ID, sha, "cand / other (push)")
+	require.Len(t, other, 1)
+	assert.Equal(t, commitstatus.CommitStatusSkipped, other[0].State)
 }
 
 func TestGetCommitActionsStatusMap(t *testing.T) {
