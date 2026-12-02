@@ -257,22 +257,27 @@ var errJobAlreadyClaimed = errors.New("job already claimed by another runner")
 // It is a var only so tests can shrink it to exercise pagination cheaply.
 var pickTaskBatchSize = 100
 
+// maxFailedClaimsPerPick bounds the failed claims of one CreateTaskForRunner call,
+// so a backlog of broken jobs is not walked in full on every runner poll.
+const maxFailedClaimsPerPick = 20
+
 // CreateTaskForRunner finds a waiting job that matches the runner's labels and
 // atomically claims it. It iterates through all matching jobs so that a
 // concurrent claim by another runner (which would lose the optimistic lock on
 // job #1) does not leave the remaining jobs permanently unassigned.
-func CreateTaskForRunner(ctx context.Context, runner *ActionRunner) (*ActionTask, []*ActionRunJob, error) {
-	return createTaskForRunner(ctx, runner, nil)
+// Jobs in skipJobIDs are left in the queue.
+func CreateTaskForRunner(ctx context.Context, runner *ActionRunner, skipJobIDs ...int64) (*ActionTask, []*ActionRunJob, error) {
+	return createTaskForRunner(ctx, runner, nil, skipJobIDs)
 }
 
 // CreateTaskForRunnerWithDeferral is CreateTaskForRunner that also reports whether it skipped a matching
 // job because a higher-priority runner gets the first go at it (see ActionRunner.Priority).
-func CreateTaskForRunnerWithDeferral(ctx context.Context, runner *ActionRunner) (task *ActionTask, cancelledJobs []*ActionRunJob, deferred bool, err error) {
-	task, cancelledJobs, err = createTaskForRunner(ctx, runner, &deferred)
+func CreateTaskForRunnerWithDeferral(ctx context.Context, runner *ActionRunner, skipJobIDs ...int64) (task *ActionTask, cancelledJobs []*ActionRunJob, deferred bool, err error) {
+	task, cancelledJobs, err = createTaskForRunner(ctx, runner, &deferred, skipJobIDs)
 	return task, cancelledJobs, deferred, err
 }
 
-func createTaskForRunner(ctx context.Context, runner *ActionRunner, deferred *bool) (task *ActionTask, cancelledJobs []*ActionRunJob, err error) {
+func createTaskForRunner(ctx context.Context, runner *ActionRunner, deferred *bool, skipJobIDs []int64) (task *ActionTask, cancelledJobs []*ActionRunJob, err error) {
 	if db.InTransaction(ctx) {
 		return nil, nil, errors.New("CreateTaskForRunner must not be called within a database transaction")
 	}
@@ -284,8 +289,13 @@ func createTaskForRunner(ctx context.Context, runner *ActionRunner, deferred *bo
 	// A job that turns waiting behind the cursor bumps the tasks version so the next poll finds it.
 	var cursorAttemptID, cursorID int64
 	deferral := newRunnerDeferral(runner)
+	var claimErr error
+	var failedClaims int
 	for {
 		sess := JobQueueOptions{RepoID: runner.RepoID, OwnerID: runner.OwnerID, Status: StatusWaiting}.session(ctx)
+		if len(skipJobIDs) > 0 {
+			sess.And(builder.NotIn("`action_run_job`.id", skipJobIDs))
+		}
 		if cursorID > 0 {
 			sess.And(builder.Gte{"run_attempt_id": cursorAttemptID}, builder.Or(builder.Gt{"run_attempt_id": cursorAttemptID}, builder.Gt{"id": cursorID}))
 		}
@@ -308,15 +318,27 @@ func createTaskForRunner(ctx context.Context, runner *ActionRunner, deferred *bo
 			if cancelled {
 				cancelledJobs = append(cancelledJobs, v)
 			}
-			if err != nil || task != nil {
-				return task, cancelledJobs, err
+			if task != nil {
+				return task, cancelledJobs, nil
 			}
-			// Another runner claimed this job concurrently, or it was cancelled. Try the next one.
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, cancelledJobs, err
+				}
+				// A job that cannot be claimed must not block the jobs behind it.
+				log.Error("CreateTaskForRunner: claim job %d: %v", v.ID, err)
+				if failedClaims++; failedClaims == maxFailedClaimsPerPick {
+					return nil, cancelledJobs, err
+				}
+				claimErr = err
+			}
+			// Another runner claimed this job concurrently, it was cancelled, or it failed. Try the next one.
 		}
 
 		// A short page means no waiting jobs remain beyond it.
 		if len(jobs) < pickTaskBatchSize {
-			return nil, cancelledJobs, nil
+			// Report a failed claim when nothing was claimed, so the runner polls again instead of waiting for the next tasks version.
+			return nil, cancelledJobs, claimErr
 		}
 		last := jobs[len(jobs)-1]
 		cursorAttemptID, cursorID = last.RunAttemptID, last.ID

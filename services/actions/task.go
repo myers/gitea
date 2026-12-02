@@ -64,6 +64,9 @@ func releaseTaskForRunnerCleanup(t *actions_model.ActionTask) {
 	}
 }
 
+// maxSkippedJobsPerPick bounds the claimed jobs one pick releases because their payload cannot be assembled.
+const maxSkippedJobsPerPick = 3
+
 func PickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv1.Task, bool, error) {
 	task, ok, _, err := pickTask(ctx, runner)
 	return task, ok, err
@@ -100,25 +103,37 @@ func pickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 		}
 	}
 
-	t, cancelledJobs, deferred, err := actions_model.CreateTaskForRunnerWithDeferral(ctx, runner)
-	NotifyWorkflowJobsAndRunsStatusUpdate(context.WithoutCancel(ctx), cancelledJobs) // the cancellations are committed even if the runner went away
-	EmitJobsIfReadyByJobs(cancelledJobs)
-	if err != nil {
-		return nil, false, false, fmt.Errorf("CreateTaskForRunner: %w", err)
-	}
-	if t == nil {
-		return nil, false, deferred, nil
-	}
+	// A claimed job whose payload cannot be assembled is released and skipped, so it does not block the jobs behind it.
+	// The number of skips is bounded, a failure that hits every job must not churn through the whole queue.
+	var skipJobIDs []int64
+	var buildErr error
+	for {
+		t, cancelledJobs, deferred, err := actions_model.CreateTaskForRunnerWithDeferral(ctx, runner, skipJobIDs...)
+		NotifyWorkflowJobsAndRunsStatusUpdate(context.WithoutCancel(ctx), cancelledJobs) // the cancellations are committed even if the runner went away
+		EmitJobsIfReadyByJobs(cancelledJobs)
+		if err != nil {
+			return nil, false, false, fmt.Errorf("CreateTaskForRunner: %w", err)
+		}
+		if t == nil {
+			// report a skipped job, so the runner polls again instead of waiting for the next tasks version
+			return nil, false, deferred && buildErr == nil, buildErr
+		}
 
-	task, job, err = buildRunnerTask(ctx, t)
-	if err != nil {
+		task, job, buildErr = buildRunnerTask(ctx, t)
+		if buildErr == nil {
+			actionTask = t
+			break
+		}
 		// The job was already claimed but assembling its payload failed; release the
 		// claim so the job returns to the waiting queue instead of being stranded in
 		// running state with no runner ever executing it.
 		releaseTaskForRunnerCleanup(t)
-		return nil, false, false, err
+		log.Error("PickTask: build task for job %d: %v", t.JobID, buildErr)
+		skipJobIDs = append(skipJobIDs, t.JobID)
+		if ctx.Err() != nil || len(skipJobIDs) == maxSkippedJobsPerPick {
+			return nil, false, false, buildErr
+		}
 	}
-	actionTask = t
 
 	CreateCommitStatusForRunJobs(ctx, job.Run, job)
 	NotifyWorkflowJobStatusUpdateWithTask(ctx, job, actionTask)
@@ -131,7 +146,7 @@ func pickTask(ctx context.Context, runner *actions_model.ActionRunner) (*runnerv
 	// The job is claimed and its payload assembled, but if the request context was cancelled meanwhile, response can no longer reach the runner.
 	// Release the claim so another runner can pick the job up.
 	if err := ctx.Err(); err != nil {
-		releaseTaskForRunnerCleanup(t)
+		releaseTaskForRunnerCleanup(actionTask)
 		return nil, false, false, err
 	}
 
