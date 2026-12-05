@@ -89,6 +89,7 @@ func testGitGeneral(t *testing.T, u *url.URL) {
 		t.Run("CreateProtectedBranch", doCreateProtectedBranch(&httpContext, dstPath))
 		t.Run("BranchProtectMerge", doBranchProtectPRMerge(&httpContext, dstPath))
 		t.Run("AutoMerge", doAutoPRMerge(&httpContext, dstPath))
+		t.Run("BranchProtectStatusCheckPush", doBranchProtectStatusCheckPush(&httpContext, dstPath))
 		t.Run("CreatePRAndSetManuallyMerged", doCreatePRAndSetManuallyMerged(httpContext, httpContext, dstPath, "master", "test-manually-merge"))
 		t.Run("MergeFork", func(t *testing.T) {
 			defer tests.PrintCurrentTest(t)()
@@ -489,6 +490,41 @@ func doBranchProtectPRMerge(baseCtx *APITestContext, dstPath string) func(t *tes
 	}
 }
 
+func doBranchProtectStatusCheckPush(baseCtx *APITestContext, dstPath string) func(t *testing.T) {
+	return func(t *testing.T) {
+		defer tests.PrintCurrentTest(t)()
+		ctx := NewAPITestContext(t, baseCtx.Username, baseCtx.Reponame, auth_model.AccessTokenScopeWriteRepository)
+
+		t.Run("CheckoutProtected", doGitCheckoutBranch(dstPath, "protected"))
+		t.Run("PullProtected", doGitPull(dstPath, "origin", "protected"))
+		t.Run("ProtectWithStatusCheck", doProtectBranchExt(ctx, "protected", doProtectBranchOptions{
+			UserToWhitelistPush:     baseCtx.Username,
+			StatusCheckPatterns:     []string{"ci"},
+			BlockAdminMergeOverride: true, // the owner is a repo admin, who would bypass the check
+		}))
+		_, err := generateCommitWithNewData(t.Context(), testFileSizeSmall, dstPath, "user2@example.com", "User Two", "status-check-push-")
+		require.NoError(t, err)
+		sha, _, err := gitcmd.NewCommand("rev-parse", "HEAD").WithDir(dstPath).RunStdString(t.Context())
+		require.NoError(t, err)
+		sha = strings.TrimSpace(sha)
+		t.Run("PushCandidateBranch", doGitPushTestRepository(dstPath, "origin", "protected:status-check-candidate"))
+
+		pushFails := func(t *testing.T) {
+			_, stderr, err := gitcmd.NewCommand("push", "origin", "protected").WithDir(dstPath).RunStdString(t.Context())
+			require.Error(t, err)
+			assert.Contains(t, stderr, "not all required status checks on "+sha+" are successful")
+		}
+		t.Run("PushWithoutStatusFails", pushFails)
+		t.Run("CreatePendingStatus", doAPICreateCommitStatusTest(ctx, sha, commitstatus.CommitStatusPending, "ci"))
+		t.Run("PushWithPendingStatusFails", pushFails)
+		t.Run("CreateSuccessStatus", doAPICreateCommitStatusTest(ctx, sha, commitstatus.CommitStatusSuccess, "ci"))
+		t.Run("PushWithSuccessStatus", doGitPushTestRepository(dstPath, "origin", "protected"))
+
+		t.Run("RestoreProtection", doProtectBranchExt(ctx, "protected", doProtectBranchOptions{StatusCheckPatterns: []string{"*"}}))
+		t.Run("CheckoutMaster", doGitCheckoutBranch(dstPath, "master"))
+	}
+}
+
 func doProtectBranch(ctx APITestContext, branch, userToWhitelistPush, userToWhitelistForcePush, unprotectedFilePatterns, protectedFilePatterns string) func(t *testing.T) {
 	return doProtectBranchExt(ctx, branch, doProtectBranchOptions{
 		UserToWhitelistPush:      userToWhitelistPush,
@@ -502,6 +538,8 @@ type doProtectBranchOptions struct {
 	UserToWhitelistPush, UserToWhitelistForcePush, UnprotectedFilePatterns, ProtectedFilePatterns string
 
 	StatusCheckPatterns []string
+
+	BlockAdminMergeOverride bool
 }
 
 func doProtectBranchExt(ctx APITestContext, ruleName string, opts doProtectBranchOptions) func(t *testing.T) {
@@ -532,6 +570,10 @@ func doProtectBranchExt(ctx APITestContext, ruleName string, opts doProtectBranc
 		if len(opts.StatusCheckPatterns) > 0 {
 			formData["enable_status_check"] = "on"
 			formData["status_check_contexts"] = strings.Join(opts.StatusCheckPatterns, "\n")
+		}
+
+		if opts.BlockAdminMergeOverride {
+			formData["block_admin_merge_override"] = "on"
 		}
 
 		// Send the request to update branch protection settings

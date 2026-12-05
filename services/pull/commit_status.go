@@ -100,6 +100,19 @@ func IsPullCommitStatusPass(ctx context.Context, pr *issues_model.PullRequest) (
 	return state.IsSuccess(), nil
 }
 
+// IsCommitStatusPass reports whether every required status check of the branch rule passes on sha
+func IsCommitStatusPass(ctx context.Context, repo *repo_model.Repository, pb *git_model.ProtectedBranch, sha string) (bool, error) {
+	required, err := EffectiveRequiredContexts(ctx, repo, pb)
+	if err != nil {
+		return false, err
+	}
+	commitStatuses, err := git_model.GetLatestCommitStatus(ctx, repo.ID, sha, db.ListOptionsAll)
+	if err != nil {
+		return false, fmt.Errorf("GetLatestCommitStatus: %w", err)
+	}
+	return MergeRequiredContextsCommitStatus(commitStatuses, required).IsSuccess(), nil
+}
+
 // GetPullRequestCommitStatusState returns pull request merged commit status state
 func GetPullRequestCommitStatusState(ctx context.Context, pr *issues_model.PullRequest) (commitstatus.CommitStatusState, error) {
 	// Ensure HeadRepo is loaded

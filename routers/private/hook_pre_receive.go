@@ -223,6 +223,20 @@ func preReceiveBranch(ctx *preReceiveContext, oldCommitID, newCommitID string, r
 		}
 	}
 
+	// A direct push needs green required statuses on its new tip, as a merge does on the PR head; a PR merge is checked by the merge
+	if canPush && ctx.opts.PullRequestID == 0 && protectBranch.EnableStatusCheck &&
+		!git_model.CanBypassBranchProtection(ctx, protectBranch, ctx.Doer, ctx.Repo.Permission.IsAdmin()) {
+		pass, err := pull_service.IsCommitStatusPass(ctx, repo, protectBranch, newCommitID)
+		if err != nil {
+			ctx.PrivateInternalErrorf("Unable to get commit status of %s: %v", newCommitID, err)
+			return
+		}
+		if !pass {
+			ctx.PrivateUserErrorf(http.StatusForbidden, "Not allowed to push to protected branch %s: not all required status checks on %s are successful", branchName, newCommitID)
+		}
+		return
+	}
+
 	// 6. If we're not allowed to push directly
 	if !canPush {
 		// Is this is a merge from the UI/API?
