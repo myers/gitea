@@ -58,7 +58,7 @@ func ParseScopedWorkflows(ctx context.Context, gitRepo *git.Repository, sourceCo
 }
 
 // MatchScopedWorkflows evaluates already-parsed scoped workflows against one consuming event.
-// It returns the workflows whose `on:` matches, and those that matched the event but were excluded by a branch/paths filter (filtered).
+// It returns the workflows whose `on:` matches, and those that matched the event but were excluded by a paths filter (filtered).
 func MatchScopedWorkflows(
 	ctx context.Context,
 	parsed []*ParsedScopedWorkflow,

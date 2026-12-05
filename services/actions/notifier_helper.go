@@ -777,7 +777,7 @@ func detectAndHandleScopedWorkflows(
 }
 
 // detectScopedWorkflowsForSource detects the scoped workflows from the source repo at its default branch.
-// detected are the workflows to run; filtered matched the event but were excluded by a branch/paths
+// detected are the workflows to run; filtered matched the event but were excluded by a paths
 // filter, and later post a skipped commit status only for a required-check context.
 func detectScopedWorkflowsForSource(
 	ctx context.Context,

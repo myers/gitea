@@ -38,7 +38,7 @@ type detectResult int
 const (
 	detectMatched       detectResult = iota // event matched; run normally
 	detectNotApplicable                     // event/type doesn't apply; create nothing
-	detectFilteredOut                       // matched but excluded by a branch/paths filter; posts a skipped commit status when the context is a required check
+	detectFilteredOut                       // matched but excluded by a paths filter; posts a skipped commit status when the context is a required check
 )
 
 func init() {
@@ -393,7 +393,7 @@ func matchPushEvent(ctx context.Context, gitRepo *git.Repository, commit *git.Co
 		return detectMatched
 	}
 
-	matchTimes := 0
+	matchTimes, refFilters, refMatches := 0, 0, 0
 	hasBranchFilter := false
 	hasTagFilter := false
 	refName := git.RefName(pushPayload.Ref)
@@ -402,6 +402,7 @@ func matchPushEvent(ctx context.Context, gitRepo *git.Repository, commit *git.Co
 		switch cond {
 		case "branches":
 			hasBranchFilter = true
+			refFilters++
 			if !refName.IsBranch() {
 				break
 			}
@@ -411,9 +412,11 @@ func matchPushEvent(ctx context.Context, gitRepo *git.Repository, commit *git.Co
 			}
 			if !workflowpattern.Skip(patterns, []string{refName.BranchName()}) {
 				matchTimes++
+				refMatches++
 			}
 		case "branches-ignore":
 			hasBranchFilter = true
+			refFilters++
 			if !refName.IsBranch() {
 				break
 			}
@@ -423,9 +426,11 @@ func matchPushEvent(ctx context.Context, gitRepo *git.Repository, commit *git.Co
 			}
 			if !workflowpattern.Filter(patterns, []string{refName.BranchName()}) {
 				matchTimes++
+				refMatches++
 			}
 		case "tags":
 			hasTagFilter = true
+			refFilters++
 			if !refName.IsTag() {
 				break
 			}
@@ -435,9 +440,11 @@ func matchPushEvent(ctx context.Context, gitRepo *git.Repository, commit *git.Co
 			}
 			if !workflowpattern.Skip(patterns, []string{refName.TagName()}) {
 				matchTimes++
+				refMatches++
 			}
 		case "tags-ignore":
 			hasTagFilter = true
+			refFilters++
 			if !refName.IsTag() {
 				break
 			}
@@ -447,6 +454,7 @@ func matchPushEvent(ctx context.Context, gitRepo *git.Repository, commit *git.Co
 			}
 			if !workflowpattern.Filter(patterns, []string{refName.TagName()}) {
 				matchTimes++
+				refMatches++
 			}
 		case "paths":
 			if refName.IsTag() {
@@ -489,9 +497,14 @@ func matchPushEvent(ctx context.Context, gitRepo *git.Repository, commit *git.Co
 	// if both branch and tag filter are defined in the workflow only one needs to match
 	if hasBranchFilter && hasTagFilter {
 		matchTimes++
+		refMatches++
 	}
 	if matchTimes == len(evt.Acts()) {
 		return detectMatched
+	}
+	// A workflow meant for other refs vouches for nothing on this one: no skipped status.
+	if refMatches < refFilters {
+		return detectNotApplicable
 	}
 	return detectFilteredOut
 }
@@ -533,7 +546,7 @@ func matchIssuesEvent(issuePayload *api.IssuePayload, evt *jobparser.Event) bool
 func matchPullRequestEvent(ctx context.Context, gitRepo *git.Repository, commit *git.Commit, prPayload *api.PullRequestPayload, evt *jobparser.Event) detectResult {
 	acts := evt.Acts()
 	activityTypeMatched := false
-	matchTimes := 0
+	matchTimes, branchFilters, branchMatches := 0, 0, 0
 
 	if vals, ok := acts["types"]; !ok {
 		// defaultly, only pull request `opened`, `reopened` and `synchronized` will trigger workflow
@@ -580,6 +593,7 @@ func matchPullRequestEvent(ctx context.Context, gitRepo *git.Repository, commit 
 			// types have been checked
 			continue
 		case "branches":
+			branchFilters++
 			refName := git.RefName(prPayload.PullRequest.Base.Ref)
 			patterns, err := workflowpattern.CompilePatterns(vals...)
 			if err != nil {
@@ -587,8 +601,10 @@ func matchPullRequestEvent(ctx context.Context, gitRepo *git.Repository, commit 
 			}
 			if !workflowpattern.Skip(patterns, []string{refName.ShortName()}) {
 				matchTimes++
+				branchMatches++
 			}
 		case "branches-ignore":
+			branchFilters++
 			refName := git.RefName(prPayload.PullRequest.Base.Ref)
 			patterns, err := workflowpattern.CompilePatterns(vals...)
 			if err != nil {
@@ -596,6 +612,7 @@ func matchPullRequestEvent(ctx context.Context, gitRepo *git.Repository, commit 
 			}
 			if !workflowpattern.Filter(patterns, []string{refName.ShortName()}) {
 				matchTimes++
+				branchMatches++
 			}
 		case "paths":
 			filesChanged, err := headCommit.GetFilesChangedSinceCommit(ctx, gitRepo, prPayload.PullRequest.MergeBase)
@@ -627,7 +644,7 @@ func matchPullRequestEvent(ctx context.Context, gitRepo *git.Repository, commit 
 			log.Warn("pull request event unsupported condition %q", cond)
 		}
 	}
-	if !activityTypeMatched {
+	if !activityTypeMatched || branchMatches < branchFilters {
 		return detectNotApplicable
 	}
 	if matchTimes != len(evt.Acts()) {

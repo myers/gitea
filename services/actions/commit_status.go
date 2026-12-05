@@ -212,7 +212,7 @@ func requiredStatusContextGlobs(ctx context.Context, repo *repo_model.Repository
 }
 
 // CreateSkippedCommitStatusForFilteredWorkflow posts a skipped commit status for each job of a
-// workflow that matched the triggering event but was excluded by a branch/paths filter.
+// workflow that matched the triggering event but was excluded by a paths filter.
 // This lets a required status check tied to that context be satisfied without the workflow running.
 // Only contexts matching requiredGlobs are posted; a non-required context gets no skipped status,
 // and neither does a context the commit already has a status for.

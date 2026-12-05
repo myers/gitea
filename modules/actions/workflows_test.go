@@ -287,7 +287,7 @@ func TestDetectMatched(t *testing.T) {
 			expected: detectMatched,
 		},
 		{
-			desc:         "push branch filter excludes -> filtered out",
+			desc:         "push branch filter excludes -> not applicable, so no skipped status",
 			triggedEvent: webhook_module.HookEventPush,
 			payload: &api.PushPayload{
 				Ref:     "refs/heads/feature/x",
@@ -296,7 +296,26 @@ func TestDetectMatched(t *testing.T) {
 			},
 			commit:   nil,
 			yamlOn:   "on:\n  push:\n    branches: [main]",
-			expected: detectFilteredOut,
+			expected: detectNotApplicable,
+		},
+		{
+			desc:         "push branches-ignore excludes -> not applicable, so no skipped status",
+			triggedEvent: webhook_module.HookEventPush,
+			payload:      &api.PushPayload{Ref: "refs/heads/main", Before: "0000000"},
+			commit:       nil,
+			yamlOn:       "on:\n  push:\n    branches-ignore: [main]",
+			expected:     detectNotApplicable,
+		},
+		{
+			desc:         "pull_request base branch filter excludes -> not applicable, so no skipped status",
+			triggedEvent: webhook_module.HookEventPullRequest,
+			payload: &api.PullRequestPayload{
+				Action:      api.HookIssueOpened,
+				PullRequest: &api.PullRequest{Base: &api.PRBranchInfo{Ref: "dev"}},
+			},
+			commit:   nil,
+			yamlOn:   "on:\n  pull_request:\n    branches: [main]",
+			expected: detectNotApplicable,
 		},
 	}
 
