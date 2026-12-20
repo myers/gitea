@@ -6,6 +6,7 @@ package issues_test
 import (
 	"testing"
 
+	"gitea.dev/models/db"
 	issues_model "gitea.dev/models/issues"
 	"gitea.dev/models/unittest"
 	user_model "gitea.dev/models/user"
@@ -69,4 +70,44 @@ func TestCreateIssueDependency(t *testing.T) {
 	issue2Reopened, err := issues_model.GetIssueByID(t.Context(), 2)
 	assert.NoError(t, err)
 	assert.False(t, issue2Reopened.IsClosed)
+}
+
+func TestDependenciesPageInAFixedOrder(t *testing.T) {
+	assert.NoError(t, unittest.PrepareTestDatabase())
+
+	user := unittest.AssertExistsAndLoadBean(t, &user_model.User{ID: 1})
+	issue := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 1})
+
+	// Issues created in the same second: only the ID can order them.
+	var want []int64
+	for i := range 5 {
+		other := &issues_model.Issue{
+			RepoID: issue.RepoID, Index: int64(1000 + i), PosterID: user.ID,
+			Title: "same second", CreatedUnix: 1700000000,
+		}
+		_, err := db.GetEngine(t.Context()).NoAutoTime().Insert(other)
+		assert.NoError(t, err)
+		assert.NoError(t, issues_model.CreateIssueDependency(t.Context(), user, issue, other))
+		assert.NoError(t, issues_model.CreateIssueDependency(t.Context(), user, other, unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 2})))
+		want = append([]int64{other.ID}, want...)
+	}
+
+	var paged []int64
+	for page := 1; page <= 3; page++ {
+		deps, total, err := issue.BlockedByDependencies(t.Context(), db.ListOptions{Page: page, PageSize: 2})
+		assert.NoError(t, err)
+		assert.EqualValues(t, len(want), total)
+		for _, dep := range deps {
+			paged = append(paged, dep.Issue.ID)
+		}
+	}
+	assert.Equal(t, want, paged)
+
+	blocking, err := unittest.AssertExistsAndLoadBean(t, &issues_model.Issue{ID: 2}).BlockingDependencies(t.Context())
+	assert.NoError(t, err)
+	var ids []int64
+	for _, dep := range blocking {
+		ids = append(ids, dep.Issue.ID)
+	}
+	assert.Equal(t, want, ids)
 }
